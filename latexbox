@@ -1,0 +1,103 @@
+#!/usr/bin/env bash
+#
+# latexbox — compile LaTeX projects to PDF inside a throwaway container.
+#
+# Your project tree only ever receives the final .pdf. All intermediates and
+# the LaTeX .log live in a persistent per-project cache outside the tree
+# (~/.cache/docker-latex/<project>), which also makes rebuilds incremental.
+#
+#   latexbox build <dir> [main.tex]   compile once (prints errors on failure)
+#   latexbox watch <dir> [main.tex]   recompile on every save (needs entr)
+#   latexbox clean [<dir>]            drop a project's cache (or all caches)
+#
+set -uo pipefail
+
+IMAGE="latexbox"
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+SELF="$SCRIPT_DIR/latexbox"
+COMPILE="$SCRIPT_DIR/compile.sh"
+CACHE_ROOT="${XDG_CACHE_HOME:-$HOME/.cache}/docker-latex"
+
+usage() {
+    cat >&2 <<'EOF'
+latexbox — compile LaTeX projects to PDF inside a throwaway container.
+
+Your project tree only ever receives the final .pdf. All intermediates and the
+LaTeX .log live in a persistent per-project cache outside the tree
+(~/.cache/docker-latex/<project>), which also makes rebuilds incremental.
+
+  latexbox build <dir> [main.tex]   compile once (prints errors on failure)
+  latexbox watch <dir> [main.tex]   recompile on every save (needs entr)
+  latexbox clean [<dir>]            drop a project's cache (or all caches)
+EOF
+    exit "${1:-0}"
+}
+
+# Map an absolute (already realpath-canonicalized) project path to its cache dir.
+# A short sha256 of the full path guarantees uniqueness (no slash/underscore
+# collisions, bounded length); the basename prefix keeps it human-readable.
+cache_dir() {
+    local path="$1" base hash
+    base="$(basename "$path")"
+    base="${base//[^A-Za-z0-9._-]/_}"
+    hash="$(printf '%s' "$path" | sha256sum | cut -c1-12)"
+    printf '%s/%s-%s' "$CACHE_ROOT" "$base" "$hash"
+}
+
+ensure_image() {
+    if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
+        echo "Building '$IMAGE' image (one-time, downloads ~2GB of TeX Live)..." >&2
+        docker build -t "$IMAGE" "$SCRIPT_DIR" || exit 1
+    fi
+}
+
+# Populate PROJECT_DIR, MAIN_TEX, CDIR from the remaining CLI args.
+resolve() {
+    PROJECT_DIR="$(realpath "${1:-.}")"
+    MAIN_TEX="${2:-main.tex}"
+    [[ -d "$PROJECT_DIR" ]] || { echo "Error: '$PROJECT_DIR' is not a directory" >&2; exit 1; }
+    CDIR="$(cache_dir "$PROJECT_DIR")"
+}
+
+do_build() {
+    resolve "$@"
+    [[ -f "$PROJECT_DIR/$MAIN_TEX" ]] || { echo "Error: '$PROJECT_DIR/$MAIN_TEX' not found" >&2; exit 1; }
+    ensure_image
+    mkdir -p "$CDIR"
+    docker run --rm \
+        -v "$PROJECT_DIR":/work \
+        -v "$CDIR":/build \
+        -v "$COMPILE":/usr/local/bin/compile:ro \
+        --user "$(id -u):$(id -g)" \
+        "$IMAGE" compile "$MAIN_TEX"
+}
+
+do_watch() {
+    resolve "$@"
+    command -v entr >/dev/null 2>&1 || { echo "Error: 'entr' is not installed (apt install entr)" >&2; exit 1; }
+    echo "Watching $PROJECT_DIR for *.tex / *.bib changes — Ctrl-C to stop."
+    # entr -d exits when a new file appears in a watched dir; the loop restarts
+    # it so newly created sources are picked up automatically.
+    while true; do
+        find "$PROJECT_DIR" -type f \( -name '*.tex' -o -name '*.bib' \) \
+            | entr -d -c "$SELF" build "$PROJECT_DIR" "$MAIN_TEX"
+    done
+}
+
+do_clean() {
+    if [[ $# -ge 1 ]]; then
+        resolve "$@"
+        rm -rf "$CDIR" && echo "Removed cache: $CDIR"
+    else
+        rm -rf "$CACHE_ROOT" && echo "Removed all caches under: $CACHE_ROOT"
+    fi
+}
+
+cmd="${1:-}"; [[ $# -gt 0 ]] && shift
+case "$cmd" in
+    build) do_build "$@" ;;
+    watch) do_watch "$@" ;;
+    clean) do_clean "$@" ;;
+    ""|-h|--help|help) usage 0 ;;
+    *) echo "Unknown command: '$cmd'" >&2; usage 1 ;;
+esac
